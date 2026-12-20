@@ -1,0 +1,5 @@
+-r requirements.txt
+pytest>=8
+pytest-asyncio>=0.23
+# только для tools/make_placeholders.py (генерация демо-картинок)
+pillow
