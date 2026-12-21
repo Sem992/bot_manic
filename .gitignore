@@ -9,3 +9,4 @@ data/*.db-*
 *.log
 .idea/
 .vscode/
+data/*.bak

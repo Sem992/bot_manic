@@ -12,14 +12,14 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from bot import keyboards as kb
-from bot.catalog import MASTER_ID, Service, get_service
+from bot.catalog import MASTER, MASTER_ID, Service, get_service
 from bot.config import Settings
-from bot.db import Database
+from bot.db import Database, SlotUnavailable
 from bot.handlers.common import WELCOME, reset
 from bot.states import BookingForm
 from bot.utils import (
-    available_days, clean_name, esc, fmt_date, fmt_id, normalize_phone, remove_reply_kb,
-    reply, request_text, safe_delete, show, time_slots,
+    TAKEN_TEXT, clean_name, esc, fmt_date, fmt_id, normalize_phone, remove_reply_kb,
+    reply, request_text, safe_delete, show,
 )
 
 log = logging.getLogger(__name__)
@@ -36,29 +36,46 @@ def _service(data: dict) -> Service:
 
 # ---------- шаги (рисуют экран и ставят состояние) ----------
 
-async def step_service(event: CallbackQuery | Message, state: FSMContext, settings: Settings) -> None:
+def _with_notice(notice: str, text: str) -> str:
+    return f"{notice}\n\n{text}" if notice else text
+
+
+async def step_service(event: CallbackQuery | Message, state: FSMContext, settings: Settings,
+                       db: Database) -> None:
     await state.set_state(BookingForm.service)
     await reply(event, "📅 <b>Запись</b>\n\nВыберите услугу:", kb.book_services())
 
 
-async def step_date(event: CallbackQuery | Message, state: FSMContext, settings: Settings) -> None:
+async def step_date(event: CallbackQuery | Message, state: FSMContext, settings: Settings,
+                    db: Database, notice: str = "") -> None:
     svc = _service(await state.get_data())
-    days = available_days(svc.duration_min, _now(settings))
+    days = list(await db.get_availability(svc.duration_min, _now(settings)))
     await state.set_state(BookingForm.date)
-    await reply(event, f"📅 <b>{esc(svc.name)}</b> · {svc.price} ₽\n\nВыберите желаемую дату:",
-                kb.book_dates(days))
+    if days:
+        text = f"📅 <b>{esc(svc.name)}</b> · {svc.price} ₽\n\nВыберите желаемую дату:"
+    else:
+        text = (f"📅 <b>{esc(svc.name)}</b>\n\nСвободных дат пока нет 💗\n"
+                f"Загляните позже или напишите мастеру: {esc(MASTER.contact)}")
+    await reply(event, _with_notice(notice, text), kb.book_dates(days))
 
 
-async def step_time(event: CallbackQuery | Message, state: FSMContext, settings: Settings) -> None:
+async def step_time(event: CallbackQuery | Message, state: FSMContext, settings: Settings,
+                    db: Database, notice: str = "") -> None:
     data = await state.get_data()
     svc = _service(data)
-    slots = time_slots(svc.duration_min, date.fromisoformat(data["date"]), _now(settings))
+    slots = (await db.get_availability(svc.duration_min, _now(settings))).get(
+        date.fromisoformat(data["date"]), [])
+    if not slots:  # пока клиент выбирал, весь день заняли или закрыли
+        await step_date(event, state, settings, db,
+                        notice=notice or "На эту дату свободного времени не осталось.")
+        return
     await state.set_state(BookingForm.time)
-    await reply(event, f"🕐 <b>{fmt_date(data['date'])}</b>\n\nВыберите желаемое время:",
+    await reply(event, _with_notice(notice, f"🕐 <b>{fmt_date(data['date'])}</b>\n\nВыберите желаемое время:"),
                 kb.book_times(slots))
 
 
-async def step_name(event: CallbackQuery | Message, state: FSMContext, settings: Settings) -> None:
+async def step_name(event: CallbackQuery | Message, state: FSMContext, settings: Settings,
+                    db: Database) -> None:
     data = await state.get_data()
     suggested = data.get("name")
     if not suggested:
@@ -71,7 +88,8 @@ async def step_name(event: CallbackQuery | Message, state: FSMContext, settings:
                 kb.book_name(suggested))
 
 
-async def step_phone(event: CallbackQuery | Message, state: FSMContext, settings: Settings) -> None:
+async def step_phone(event: CallbackQuery | Message, state: FSMContext, settings: Settings,
+                     db: Database) -> None:
     await state.set_state(BookingForm.phone)
     msg = event.message if isinstance(event, CallbackQuery) else event
     if isinstance(event, CallbackQuery):
@@ -83,7 +101,8 @@ async def step_phone(event: CallbackQuery | Message, state: FSMContext, settings
     )
 
 
-async def step_confirm(event: CallbackQuery | Message, state: FSMContext, settings: Settings) -> None:
+async def step_confirm(event: CallbackQuery | Message, state: FSMContext, settings: Settings,
+                       db: Database) -> None:
     data = await state.get_data()
     svc = _service(data)
     await state.set_state(BookingForm.confirm)
@@ -108,54 +127,60 @@ STEPS = {"service": step_service, "date": step_date, "time": step_time,
 # ---------- вход и выбор услуги ----------
 
 @router.callback_query(F.data == "menu:book")
-async def book_start(cb: CallbackQuery, state: FSMContext, settings: Settings) -> None:
+async def book_start(cb: CallbackQuery, state: FSMContext, settings: Settings, db: Database) -> None:
     await cb.answer()
     await state.clear()
-    await step_service(cb, state, settings)
+    await step_service(cb, state, settings, db)
 
 
 @router.callback_query(F.data.startswith("book:svc:"))
-async def pick_service(cb: CallbackQuery, state: FSMContext, settings: Settings) -> None:
+async def pick_service(cb: CallbackQuery, state: FSMContext, settings: Settings, db: Database) -> None:
     svc = get_service(cb.data.removeprefix("book:svc:"))
     if svc is None:
         await cb.answer("Услуга не найдена", show_alert=True)
         return
     await cb.answer()
     await state.update_data(service_id=svc.id, date=None, time=None)
-    await step_date(cb, state, settings)
+    await step_date(cb, state, settings, db)
 
 
 # ---------- дата и время ----------
 
 @router.callback_query(BookingForm.date, F.data.startswith("book:date:"))
-async def pick_date(cb: CallbackQuery, state: FSMContext, settings: Settings) -> None:
+async def pick_date(cb: CallbackQuery, state: FSMContext, settings: Settings, db: Database) -> None:
     iso = cb.data.removeprefix("book:date:")
     svc = _service(await state.get_data())
-    if iso not in {d.isoformat() for d in available_days(svc.duration_min, _now(settings))}:
+    days = await db.get_availability(svc.duration_min, _now(settings))
+    if iso not in {d.isoformat() for d in days}:  # расписание изменилось или день разобрали
         await cb.answer("Эта дата недоступна, выберите другую", show_alert=True)
+        await step_date(cb, state, settings, db)
         return
     await cb.answer()
     await state.update_data(date=iso, time=None)
-    await step_time(cb, state, settings)
+    await step_time(cb, state, settings, db)
 
 
 @router.callback_query(BookingForm.time, F.data.startswith("book:time:"))
-async def pick_time(cb: CallbackQuery, state: FSMContext, settings: Settings) -> None:
+async def pick_time(cb: CallbackQuery, state: FSMContext, settings: Settings, db: Database) -> None:
     value = cb.data.removeprefix("book:time:")
     data = await state.get_data()
     svc = _service(data)
-    if value not in time_slots(svc.duration_min, date.fromisoformat(data["date"]), _now(settings)):
-        await cb.answer("Это время недоступно, выберите другое", show_alert=True)
+    slots = (await db.get_availability(svc.duration_min, _now(settings))).get(
+        date.fromisoformat(data["date"]), [])
+    if value not in slots:
+        await cb.answer(TAKEN_TEXT, show_alert=True)
+        await step_time(cb, state, settings, db, notice=TAKEN_TEXT)
         return
     await cb.answer()
     await state.update_data(time=value)
-    await step_name(cb, state, settings)
+    await step_name(cb, state, settings, db)
 
 
 # ---------- имя ----------
 
 @router.callback_query(BookingForm.name, F.data == "book:usename")
-async def use_suggested_name(cb: CallbackQuery, state: FSMContext, settings: Settings) -> None:
+async def use_suggested_name(cb: CallbackQuery, state: FSMContext, settings: Settings,
+                             db: Database) -> None:
     data = await state.get_data()
     name = data.get("name") or clean_name(cb.from_user.first_name)
     if not name:
@@ -163,23 +188,23 @@ async def use_suggested_name(cb: CallbackQuery, state: FSMContext, settings: Set
         return
     await cb.answer()
     await state.update_data(name=name)
-    await step_phone(cb, state, settings)
+    await step_phone(cb, state, settings, db)
 
 
 @router.message(BookingForm.name, F.text)
-async def got_name(message: Message, state: FSMContext, settings: Settings) -> None:
+async def got_name(message: Message, state: FSMContext, settings: Settings, db: Database) -> None:
     name = clean_name(message.text)
     if name is None:
         await message.answer("Пожалуйста, напишите имя буквами (от 2 до 50 символов) 💗")
         return
     await state.update_data(name=name)
-    await step_phone(message, state, settings)
+    await step_phone(message, state, settings, db)
 
 
 # ---------- телефон ----------
 
 @router.message(BookingForm.phone, F.contact)
-async def got_contact(message: Message, state: FSMContext, settings: Settings) -> None:
+async def got_contact(message: Message, state: FSMContext, settings: Settings, db: Database) -> None:
     contact = message.contact
     if contact.user_id != message.from_user.id:
         await message.answer("Отправьте, пожалуйста, свой контакт кнопкой ниже "
@@ -191,14 +216,14 @@ async def got_contact(message: Message, state: FSMContext, settings: Settings) -
         await message.answer("Не удалось распознать номер. Впишите его вручную, например +7 900 123-45-67")
         return
     await state.update_data(phone=phone)
-    await step_confirm(message, state, settings)
+    await step_confirm(message, state, settings, db)
 
 
 @router.message(BookingForm.phone, F.text)
-async def got_phone_text(message: Message, state: FSMContext, settings: Settings) -> None:
+async def got_phone_text(message: Message, state: FSMContext, settings: Settings, db: Database) -> None:
     text = message.text.strip()
     if text == kb.BACK_TXT:
-        await step_name(message, state, settings)
+        await step_name(message, state, settings, db)
         return
     if text == kb.CANCEL_TXT:
         await reset(message, state)
@@ -210,7 +235,7 @@ async def got_phone_text(message: Message, state: FSMContext, settings: Settings
         await message.answer("Не получилось распознать номер. Пример: +7 900 123-45-67")
         return
     await state.update_data(phone=phone)
-    await step_confirm(message, state, settings)
+    await step_confirm(message, state, settings, db)
 
 
 @router.message(StateFilter(BookingForm.name, BookingForm.phone))
@@ -221,13 +246,13 @@ async def wrong_input_type(message: Message) -> None:
 # ---------- навигация ----------
 
 @router.callback_query(StateFilter(BookingForm), F.data.startswith("book:back:"))
-async def go_back(cb: CallbackQuery, state: FSMContext, settings: Settings) -> None:
+async def go_back(cb: CallbackQuery, state: FSMContext, settings: Settings, db: Database) -> None:
     step = STEPS.get(cb.data.removeprefix("book:back:"))
     if step is None:
         await cb.answer()
         return
     await cb.answer()
-    await step(cb, state, settings)
+    await step(cb, state, settings, db)
 
 
 @router.callback_query(F.data == "book:cancel")
@@ -249,22 +274,25 @@ async def confirm(cb: CallbackQuery, state: FSMContext, settings: Settings,
 
     svc = get_service(data.get("service_id"))
     name, phone, iso_date, hhmm = (data.get(k) for k in ("name", "phone", "date", "time"))
-    valid = (
-        svc and name and phone and iso_date and hhmm
-        and iso_date in {d.isoformat() for d in available_days(svc.duration_min, _now(settings))}
-        and hhmm in time_slots(svc.duration_min, date.fromisoformat(iso_date), _now(settings))
-    )
-    if not valid:
+    if not (svc and name and phone and iso_date and hhmm):
         await cb.answer("Данные заявки устарели, начнём заново", show_alert=True)
-        await step_service(cb, state, settings)
+        await step_service(cb, state, settings, db)
         return
 
     try:
+        # Свободно ли время, проверяется заново внутри транзакции BEGIN IMMEDIATE:
+        # две одновременные заявки на один интервал создать нельзя.
         request_id = await db.create_request(
             client_tg_id=cb.from_user.id, client_username=cb.from_user.username,
             client_name=name, phone=phone, service_id=svc.id, service_name=svc.name,
-            date=iso_date, time=hhmm, master_id=MASTER_ID,
+            date=iso_date, time=hhmm, duration_min=svc.duration_min, now=_now(settings),
+            master_id=MASTER_ID,
         )
+    except SlotUnavailable:
+        await cb.answer(TAKEN_TEXT, show_alert=True)
+        await state.set_data({**data, "time": None})
+        await step_time(cb, state, settings, db, notice=TAKEN_TEXT)
+        return
     except Exception:
         log.exception("Не удалось сохранить заявку")
         await state.set_state(BookingForm.confirm)
@@ -287,7 +315,7 @@ async def confirm(cb: CallbackQuery, state: FSMContext, settings: Settings,
         await bot.send_message(
             settings.admin_id,
             request_text(request, "💗 <b>Новая заявка!</b>"),
-            reply_markup=kb.request_actions(request_id, is_new=True),
+            reply_markup=kb.request_actions(request_id, "new"),
         )
     except Exception:
         # Заявка уже сохранена и видна в админ-панели; клиенту об этом знать не нужно.

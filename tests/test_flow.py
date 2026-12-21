@@ -1,115 +1,9 @@
 """Сценарии «клиент → заявка → мастер» без сети: Telegram заменён фиктивной сессией."""
-import importlib
 from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
 
-import pytest
-from aiogram import Bot
-from aiogram.client.session.base import BaseSession
-from aiogram.fsm.storage.base import StorageKey
-from aiogram.methods import DeleteMessage, EditMessageText, SendMessage, SendPhoto
-from aiogram.types import Message
+from aiogram.methods import SendPhoto
 
-from bot.config import Settings
-from bot.db import Database
-from bot.main import build_dispatcher
-
-TZ = ZoneInfo("Asia/Yekaterinburg")
-ADMIN, CLIENT, STRANGER = 1000, 2000, 3000
-
-
-class FakeSession(BaseSession):
-    def __init__(self):
-        super().__init__()
-        self.calls = []
-        self._mid = 500
-
-    async def close(self): ...
-    async def stream_content(self, *a, **k):
-        yield b""
-
-    async def make_request(self, bot, method, timeout=None):
-        self.calls.append(method)
-        if isinstance(method, (SendMessage, SendPhoto)):
-            self._mid += 1
-            return Message.model_validate(
-                {"message_id": self._mid, "date": 1766200000, "chat": {"id": method.chat_id, "type": "private"},
-                 "text": "x"}, context={"bot": bot})
-        if isinstance(method, EditMessageText):
-            return True
-        return True
-
-    def sent(self, chat_id):
-        return [m for m in self.calls if isinstance(m, SendMessage) and m.chat_id == chat_id]
-
-    def edits(self):
-        return [m for m in self.calls if isinstance(m, EditMessageText)]
-
-
-class Harness:
-    def __init__(self, dp, bot, session, db):
-        self.dp, self.bot, self.session, self.db = dp, bot, session, db
-        self._uid = 0
-
-    def _user(self, uid, name="Анна"):
-        return {"id": uid, "is_bot": False, "first_name": name, "username": f"user{uid}"}
-
-    def _msg(self, uid, **extra):
-        return {"message_id": 1, "date": 1766200000, "chat": {"id": uid, "type": "private"},
-                "from": self._user(uid), **extra}
-
-    async def text(self, uid, text):
-        self._uid += 1
-        await self.dp.feed_raw_update(self.bot, {"update_id": self._uid, "message": self._msg(uid, text=text)})
-
-    async def contact(self, uid, phone, owner=None):
-        self._uid += 1
-        c = {"phone_number": phone, "first_name": "Анна", "user_id": owner or uid}
-        await self.dp.feed_raw_update(self.bot, {"update_id": self._uid, "message": self._msg(uid, contact=c)})
-
-    async def click(self, uid, data):
-        self._uid += 1
-        cb = {"id": str(self._uid), "from": self._user(uid), "chat_instance": "ci", "data": data,
-              "message": {"message_id": 7, "date": 1766200000, "chat": {"id": uid, "type": "private"},
-                          "from": {"id": 1, "is_bot": True, "first_name": "bot"}, "text": "menu"}}
-        await self.dp.feed_raw_update(self.bot, {"update_id": self._uid, "callback_query": cb})
-
-    async def state(self, uid):
-        return await self.dp.storage.get_state(StorageKey(self.bot.id, uid, uid))
-
-    def last_edit_text(self):
-        return self.session.edits()[-1].text
-
-
-def _fresh_routers():
-    # aiogram-роутер можно подключить только к одному диспетчеру, а тестов у нас много
-    from bot.handlers import admin, booking, common, fallback, works
-    for module in (common, admin, works, booking, fallback):
-        importlib.reload(module)
-
-
-@pytest.fixture
-async def h(tmp_path):
-    _fresh_routers()
-    settings = Settings(bot_token="1:x", admin_id=ADMIN, db_path=str(tmp_path / "t.db"), tz=TZ)
-    db = Database(settings.db_path)
-    await db.connect()
-    session = FakeSession()
-    bot = Bot("1:x", session=session)
-    yield Harness(build_dispatcher(settings, db), bot, session, db)
-    await db.close()
-
-
-async def book(h: Harness, uid=CLIENT, phone="+7 900 123-45-67"):
-    tomorrow = (datetime.now(TZ) + timedelta(days=1)).date().isoformat()
-    await h.click(uid, "menu:book")
-    await h.click(uid, "book:svc:manicure_gel")
-    await h.click(uid, f"book:date:{tomorrow}")
-    await h.click(uid, "book:time:15:00")
-    await h.text(uid, "Анна")
-    await h.text(uid, phone)
-    await h.click(uid, "book:confirm")
-
+from helpers import ADMIN, CLIENT, STRANGER, TZ, book
 
 async def test_start_shows_menu(h):
     await h.text(CLIENT, "/start")
@@ -208,7 +102,7 @@ async def test_stranger_cannot_use_admin(h):
 
 async def test_admin_panel_lists_and_stats(h):
     await book(h)
-    await book(h, uid=CLIENT + 1)
+    await book(h, uid=CLIENT + 1, time="17:00")  # 15:00 уже занято первой заявкой
     await h.click(ADMIN, "req:ok:1")
     await h.text(ADMIN, "/admin")
     assert "Новых заявок: 1" in h.session.sent(ADMIN)[-1].text

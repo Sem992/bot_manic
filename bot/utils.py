@@ -2,7 +2,7 @@
 import contextlib
 import html
 import re
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 
 from aiogram.exceptions import TelegramBadRequest
@@ -13,16 +13,17 @@ MONTHS = ("января", "февраля", "марта", "апреля", "ма�
 MONTHS_SHORT = ("янв", "фев", "мар", "апр", "мая", "июн",
                 "июл", "авг", "сен", "окт", "ноя", "дек")
 WEEKDAYS = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
+WEEKDAYS_FULL = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
 
-OPEN_HOUR, CLOSE_HOUR = 10, 20  # график мастера: 10:00–20:00
-DAYS_AHEAD = 14
+TAKEN_TEXT = "К сожалению, это время уже заняли. Пожалуйста, выберите другое."
 
 STATUS_LABEL = {
     "new": "Ожидает подтверждения",
     "confirmed": "Подтверждена ✅",
     "rejected": "Отклонена ❌",
+    "cancelled": "Отменена 🚫",
 }
-STATUS_ICON = {"new": "🆕", "confirmed": "✅", "rejected": "❌"}
+STATUS_ICON = {"new": "🆕", "confirmed": "✅", "rejected": "❌", "cancelled": "🚫"}
 
 esc = html.escape
 
@@ -52,40 +53,27 @@ def fmt_created(iso: str, tz: ZoneInfo) -> str:
 
 
 def request_text(r: dict, title: str, tz: ZoneInfo | None = None) -> str:
+    if r["client_tg_id"]:
+        client = f"<a href=\"tg://user?id={r['client_tg_id']}\">{esc(r['client_name'])}</a>"
+    else:  # запись добавлена мастером вручную — Telegram ID неизвестен
+        client = esc(r["client_name"])
     lines = [
         title, "",
         f"Номер: {fmt_id(r['id'])}",
-        f"Клиент: <a href=\"tg://user?id={r['client_tg_id']}\">{esc(r['client_name'])}</a>",
+        f"Клиент: {client}",
         f"Услуга: {esc(r['service_name'])}",
         f"Дата: {fmt_date(r['date'])}",
-        f"Время: {r['time']}",
+        f"Время: {r['time']}–{r['end_time']}",
         f"Телефон: {esc(r['phone'])}",
     ]
     if r.get("client_username"):
         lines.append(f"Telegram: @{esc(r['client_username'])}")
+    if r.get("source") == "manual":
+        lines.append("Источник: добавлена мастером")
     if tz is not None:
         lines.append(f"Создана: {fmt_created(r['created_at'], tz)}")
     lines += ["", f"Статус: {STATUS_LABEL[r['status']]}"]
     return "\n".join(lines)
-
-
-# ---------- даты и время ----------
-
-def time_slots(duration_min: int, day: date, now: datetime) -> list[str]:
-    """Желаемое время начала (каждый час). Услуга должна закончиться до закрытия."""
-    slots = []
-    for hour in range(OPEN_HOUR, CLOSE_HOUR):
-        if hour * 60 + duration_min > CLOSE_HOUR * 60:
-            continue
-        if datetime.combine(day, time(hour), tzinfo=now.tzinfo) <= now:
-            continue
-        slots.append(f"{hour:02d}:00")
-    return slots
-
-
-def available_days(duration_min: int, now: datetime) -> list[date]:
-    days = (now.date() + timedelta(days=i) for i in range(DAYS_AHEAD))
-    return [d for d in days if time_slots(duration_min, d, now)]
 
 
 # ---------- проверка ввода ----------

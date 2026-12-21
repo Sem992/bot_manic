@@ -7,6 +7,8 @@ from aiogram.types import CallbackQuery, Message
 from bot import keyboards as kb
 from bot.catalog import MASTER, REVIEWS, get_service
 from bot.config import Settings
+from bot.db import Database
+from bot.schedule import fmt_week_compact
 from bot.states import BookingForm
 from bot.utils import esc, fmt_duration, remove_reply_kb, show
 
@@ -101,13 +103,13 @@ async def menu_reviews(cb: CallbackQuery, state: FSMContext) -> None:
 
 
 @router.callback_query(F.data == "menu:contacts")
-async def menu_contacts(cb: CallbackQuery, state: FSMContext) -> None:
+async def menu_contacts(cb: CallbackQuery, state: FSMContext, db: Database) -> None:
     await cb.answer()
     await state.clear()
     text = (
         "📍 <b>Адрес и контакты</b>\n\n"
         f"Адрес: {esc(MASTER.address)}\n"
-        f"График: {esc(MASTER.schedule)}\n"
+        f"График работы:\n{fmt_week_compact(await db.get_week())}\n\n"
         f"Telegram: {esc(MASTER.contact)}\n\n"
         "<i>Адрес демонстрационный.</i>"
     )

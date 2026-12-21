@@ -13,6 +13,11 @@ from bot.config import BASE_DIR
 log = logging.getLogger(__name__)
 
 MASTER_ID = "alina"
+
+# Стартовый график только для новой пустой базы (ежедневно 10:00–20:00).
+# Дальше мастер меняет его в админ-панели: «Расписание».
+DEFAULT_WORK_START = "10:00"
+DEFAULT_WORK_END = "20:00"
 WORKS_DIR = BASE_DIR / "assets" / "works"
 
 
@@ -23,7 +28,6 @@ class Master:
     title: str
     city: str
     address: str
-    schedule: str
     contact: str  # @username
     about: str
     specialties: tuple[str, ...]
@@ -39,7 +43,6 @@ MASTER = Master(
     title="Алина | Nail Studio",
     city="Тюмень",
     address="Тюмень, ул. Республики, 65",
-    schedule="ежедневно с 10:00 до 20:00",
     contact="@beautyflow_demo",
     about=(
         "Привет! Меня зовут Алина. Я мастер ногтевого сервиса. "
